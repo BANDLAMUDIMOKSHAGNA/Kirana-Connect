@@ -225,6 +225,24 @@ export default function AdminDashboardPage() {
       const o = await api.getAllOrders();
       if (o && o.length > 0) setOrders(o);
 
+      const u = await api.getAdminUsers();
+      if (u && u.length > 0) {
+        const sks = u.filter((usr: any) => usr.role === 'shopkeeper').map((usr: any) => ({
+          ...usr,
+          shop_name: usr.shop_id || 'Registered Store',
+          status: usr.status || 'Active',
+          joined_date: usr.created_at ? new Date(usr.created_at).toLocaleDateString('en-IN') : 'Recent'
+        }));
+        const custs = u.filter((usr: any) => usr.role === 'customer').map((usr: any) => ({
+          ...usr,
+          orders_placed: 0,
+          total_spent: 0,
+          status: usr.status || 'Active'
+        }));
+        if (sks.length > 0) setShopkeepers(sks);
+        if (custs.length > 0) setCustomers(custs);
+      }
+
       const prods = await api.getProductsByShop('shop_1');
       if (prods && prods.length > 0) setMasterProducts(prods);
     } catch (err) {
@@ -256,9 +274,14 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleResolveComplaint = (complaintId: string) => {
+  const handleResolveComplaint = async (complaintId: string) => {
     const resolution = prompt('Enter resolution remarks for this complaint:', 'Issue resolved and settled with customer/store.');
     if (!resolution) return;
+    try {
+      await api.resolveComplaint(complaintId, resolution);
+    } catch {
+      // fallback UI update
+    }
     setComplaints(prev =>
       prev.map(c => (c.id === complaintId ? { ...c, status: 'Resolved', resolution } : c))
     );
@@ -487,7 +510,7 @@ export default function AdminDashboardPage() {
 
                 <div className="bg-[#1E293B] p-4 rounded-2xl border border-slate-700">
                   <div className="text-xs text-slate-400 font-semibold uppercase">Master Products</div>
-                  <div className="text-2xl font-black text-indigo-400 mt-1">48</div>
+                  <div className="text-2xl font-black text-indigo-400 mt-1">{metrics.total_products || 361}</div>
                   <div className="text-[11px] text-slate-400 mt-0.5">In grocery catalog</div>
                 </div>
 

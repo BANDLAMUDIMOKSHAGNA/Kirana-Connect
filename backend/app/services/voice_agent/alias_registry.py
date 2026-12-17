@@ -441,7 +441,7 @@ SEED_ALIASES: List[Dict[str, str]] = [
 ]
 
 class AliasRegistry:
-    """Manages the multilingual alias dictionary with dynamic additions."""
+    """Manages the multilingual alias dictionary backed by PostgreSQL with fast in-memory matching."""
 
     def __init__(self):
         self.aliases: List[Dict[str, str]] = list(SEED_ALIASES)
@@ -449,13 +449,50 @@ class AliasRegistry:
             a["alias"].strip().lower(): a["mp_id"] for a in self.aliases
         }
 
-    def add_alias(self, alias: str, mp_id: str, lang: str = "en") -> Dict[str, Any]:
-        """Dynamically add or update an alias without restarting server."""
+    def sync_from_db(self, db) -> None:
+        """Load persistent aliases from product_aliases table into lookup index."""
+        try:
+            from app.models.master_product import ProductAlias
+            rows = db.query(ProductAlias).all()
+            if not rows:
+                return
+            for row in rows:
+                a_clean = row.alias.strip().lower()
+                self.alias_to_mp[a_clean] = row.master_product_id
+            seen = {a["alias"].strip().lower() for a in self.aliases}
+            for row in rows:
+                a_clean = row.alias.strip().lower()
+                if a_clean not in seen:
+                    self.aliases.append({
+                        "alias": row.alias,
+                        "mp_id": row.master_product_id,
+                        "lang": row.language,
+                    })
+                    seen.add(a_clean)
+        except Exception:
+            pass
+
+    def add_alias(self, alias: str, mp_id: str, lang: str = "en", db=None) -> Dict[str, Any]:
+        """Add or update an alias and persist to PostgreSQL when a session is provided."""
         alias_clean = alias.strip().lower()
-        # Update lookup
         self.alias_to_mp[alias_clean] = mp_id
-        
-        # Check existing in list
+
+        if db is not None:
+            from app.models.master_product import ProductAlias
+            import uuid
+            existing = db.query(ProductAlias).filter(ProductAlias.alias == alias_clean).first()
+            if existing:
+                existing.master_product_id = mp_id
+                existing.language = lang
+            else:
+                db.add(ProductAlias(
+                    id=f"alias_{uuid.uuid4().hex[:8]}",
+                    master_product_id=mp_id,
+                    alias=alias_clean,
+                    language=lang,
+                ))
+            db.commit()
+
         for item in self.aliases:
             if item["alias"].strip().lower() == alias_clean:
                 item["mp_id"] = mp_id
@@ -465,7 +502,7 @@ class AliasRegistry:
         new_entry = {
             "alias": alias.strip(),
             "mp_id": mp_id,
-            "lang": lang
+            "lang": lang,
         }
         self.aliases.append(new_entry)
         return new_entry

@@ -22,10 +22,18 @@ import {
 const BASE_URL = typeof window !== 'undefined' ? '/backend-api' : (process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000');
 
 async function agentFetch<T>(endpoint: string, options?: RequestInit): Promise<T> {
+  let authHeaders: Record<string, string> = {};
+  if (typeof window !== 'undefined') {
+    const token = localStorage.getItem('kc_admin_token') || localStorage.getItem('kirana_auth_token');
+    if (token && !token.startsWith('mock_token_')) {
+      authHeaders = { Authorization: `Bearer ${token}` };
+    }
+  }
   const res = await fetch(`${BASE_URL}${endpoint}`, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
       ...(options?.headers || {})
     }
   });

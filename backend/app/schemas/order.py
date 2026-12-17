@@ -5,17 +5,30 @@ OrderStatusType = Literal[
     "Order Placed",
     "Shop Accepted",
     "Preparing Order",
+    "Packed / Ready",
     "Out for Delivery",
     "Delivered",
-    "Cancelled"
+    "Cancelled",
+    "Rejected",
 ]
+
 
 class OrderItemCreate(BaseModel):
     product_id: str
-    product_name: str
+    product_name: Optional[str] = None
     quantity: int = Field(..., gt=0)
-    unit_price: float = Field(..., gt=0)
+    unit_price: Optional[float] = Field(None, gt=0)
+    unit: Optional[str] = None
+
+
+class OrderItemOut(BaseModel):
+    product_id: str
+    product_name: str
+    quantity: int
+    unit_price: float
     unit: str
+    subtotal: float
+
 
 class OrderCreate(BaseModel):
     customer_name: str = Field(..., min_length=2, example="Ravi Kumar")
@@ -24,22 +37,25 @@ class OrderCreate(BaseModel):
     town: str = Field("Guntur", example="Guntur")
     shop_id: str = Field(..., example="shop_1")
     items: List[OrderItemCreate]
-    payment_method: Literal["Cash on Delivery", "UPI", "Credit/Debit Card"] = "Cash on Delivery"
+    payment_method: str = Field("Cash on Delivery", example="Cash on Delivery")
     special_instructions: Optional[str] = None
+
 
 class OrderStatusUpdate(BaseModel):
     status: OrderStatusType
     note: Optional[str] = None
 
+
 class OrderResponse(BaseModel):
     id: str
     shop_id: str
     shop_name: str
+    customer_id: Optional[str] = None
     customer_name: str
     customer_phone: str
     delivery_address: str
     town: str
-    items: List[OrderItemCreate]
+    items: List[OrderItemOut]
     subtotal: float
     delivery_fee: float
     platform_fee: float

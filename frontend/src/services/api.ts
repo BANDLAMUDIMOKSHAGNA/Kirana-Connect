@@ -12,12 +12,49 @@ const BASE_URL = typeof window !== 'undefined'
   ? '/backend-api'
   : (process.env.NEXT_PUBLIC_API_URL ? process.env.NEXT_PUBLIC_API_URL.replace(/\/+$/, '') : 'http://127.0.0.1:8000');
 
+function getAuthToken(endpoint: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const adminToken = localStorage.getItem('kc_admin_token');
+    const shopToken = localStorage.getItem('kc_shopkeeper_token');
+    const custToken = localStorage.getItem('kirana_auth_token');
+
+    if (
+      endpoint.startsWith('/admin') ||
+      endpoint.startsWith('/catalog/admin') ||
+      endpoint.startsWith('/catalog/custom-requests/') ||
+      (endpoint === '/orders' || endpoint.startsWith('/orders?'))
+    ) {
+      return adminToken || shopToken || custToken;
+    }
+    if (
+      endpoint.startsWith('/inventory') ||
+      endpoint.startsWith('/products') ||
+      endpoint.startsWith('/shops') ||
+      endpoint.startsWith('/orders/shop') ||
+      endpoint.includes('/status') ||
+      endpoint.startsWith('/catalog/custom-request')
+    ) {
+      return shopToken || adminToken || custToken;
+    }
+    return custToken || shopToken || adminToken;
+  } catch {
+    return null;
+  }
+}
+
 async function safeFetch<T>(endpoint: string, options?: RequestInit, fallbackData?: T): Promise<T> {
   try {
+    const token = getAuthToken(endpoint);
+    const authHeader: Record<string, string> = token && !token.startsWith('mock_token_')
+      ? { Authorization: `Bearer ${token}` }
+      : {};
+
     const res = await fetch(`${BASE_URL}${endpoint}`, {
       ...options,
       headers: {
         'Content-Type': 'application/json',
+        ...authHeader,
         ...(options?.headers || {})
       },
       signal: AbortSignal.timeout(5000)
@@ -227,6 +264,10 @@ export const api = {
     return safeFetch<Order[]>('/orders', undefined, INITIAL_ORDERS);
   },
 
+  async getMyOrders(): Promise<Order[]> {
+    return safeFetch<Order[]>('/orders/my', undefined, INITIAL_ORDERS);
+  },
+
   async updateOrderStatus(orderId: string, status: string, note?: string): Promise<Order> {
     return safeFetch<Order>(`/orders/${orderId}/status`, {
       method: 'PATCH',
@@ -304,7 +345,7 @@ export const api = {
         body: JSON.stringify({ email: email.trim(), password, remember_me: rememberMe })
       });
     } catch (err: any) {
-      if (err?.status === 403 || err?.message?.toLowerCase().includes('pending') || err?.message?.toLowerCase().includes('customer')) {
+      if (err?.status === 401 || err?.status === 403 || err?.message?.toLowerCase().includes('pending') || err?.message?.toLowerCase().includes('customer')) {
         throw err;
       }
       const cleanIdent = email.trim().toLowerCase();
@@ -363,7 +404,7 @@ export const api = {
         body: JSON.stringify({ email: email.trim(), password })
       });
     } catch (err: any) {
-      if (err?.status === 403) throw err;
+      if (err?.status === 401 || err?.status === 403) throw err;
       const clean = email.trim().toLowerCase();
       if ((clean === 'admin@kiranaconnect.in' || clean === '9000000000') && password === 'admin123') {
         return {
@@ -527,8 +568,13 @@ export const api = {
   async importCatalogCSV(file: File, commit: boolean = false): Promise<any> {
     const formData = new FormData();
     formData.append('file', file);
+    const token = getAuthToken('/catalog/admin/import-csv');
+    const headers: Record<string, string> = token && !token.startsWith('mock_token_')
+      ? { Authorization: `Bearer ${token}` }
+      : {};
     const res = await fetch(`${BASE_URL}/catalog/admin/import-csv?commit=${commit}`, {
       method: 'POST',
+      headers,
       body: formData
     });
     if (!res.ok) {

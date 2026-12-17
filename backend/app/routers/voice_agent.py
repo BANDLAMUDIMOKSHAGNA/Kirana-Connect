@@ -3,8 +3,15 @@ FastAPI Router for Kirana Connect Multilingual Voice Agent Intelligence System.
 Handles voice intent classification, command registry queries, dynamic alias
 management, and automated benchmark evaluations.
 """
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import List, Dict, Any
+from sqlalchemy.orm import Session, joinedload
+
+from app.database import get_db
+from app.models.master_product import MasterProduct, ProductAlias
+from app.models.user import User
+from app.services.catalog_queries import dt_iso
+from app.services.security import require_admin
 from app.services.voice_agent.schemas import (
     VoiceAgentRequest,
     VoiceAgentResponse,
@@ -16,7 +23,6 @@ from app.services.voice_agent.intent_classifier import classify_intent, MASTER_C
 from app.services.voice_agent.alias_registry import alias_registry
 from app.services.voice_agent.evaluator import evaluate_voice_agent
 from app.services.voice_agent.test_dataset import get_all_test_cases
-from app.database import db
 
 router = APIRouter(prefix="/voice/agent", tags=["Multilingual Voice Agent"])
 
@@ -402,15 +408,15 @@ COMMAND_REGISTRY_METADATA = [
 ]
 
 @router.post("/understand", response_model=VoiceAgentResponse)
-def understand_voice_command(request: VoiceAgentRequest):
+def understand_voice_command(request: VoiceAgentRequest, db: Session = Depends(get_db)):
     """
     Primary multilingual intelligence endpoint.
     Translates customer speech + client context into strict, validated actions.
     """
     if not request.text or not request.text.strip():
         raise HTTPException(status_code=400, detail="Voice command text cannot be empty.")
-    
-    response = classify_intent(request.text, context=request.context)
+
+    response = classify_intent(request.text, context=request.context, db=db)
     return response
 
 @router.get("/registry")
@@ -423,48 +429,77 @@ def get_command_registry():
     }
 
 @router.get("/aliases")
-def get_alias_dictionary(search: str = Query(None)):
-    """Returns all aliases in the multilingual alias dictionary."""
-    all_aliases = alias_registry.get_all()
+def get_alias_dictionary(search: str = Query(None), db: Session = Depends(get_db)):
+    """Returns all persistent aliases in the multilingual alias dictionary."""
+    alias_registry.sync_from_db(db)
+    db_rows = (
+        db.query(ProductAlias)
+        .options(joinedload(ProductAlias.master_product).joinedload(MasterProduct.category_rel))
+        .all()
+    )
+
     enriched = []
-    for item in all_aliases:
-        mp = db.master_products.get(item["mp_id"])
-        prod_name = mp["name"] if mp else item["mp_id"]
-        cat = mp.get("category", "General") if mp else "General"
-        
-        if search:
-            s_lower = search.lower()
-            if s_lower not in item["alias"].lower() and s_lower not in prod_name.lower():
-                continue
-                
-        enriched.append({
-            "id": f"alias_{abs(hash(item['alias'])) % 1000000}",
-            "master_product_id": item["mp_id"],
-            "product_name": prod_name,
-            "alias": item["alias"],
-            "language": item.get("lang", "en"),
-            "category": cat,
-            "created_at": "2026-01-01T00:00:00Z"
-        })
+    if db_rows:
+        for row in db_rows:
+            mp = row.master_product
+            prod_name = mp.name if mp else row.master_product_id
+            cat = mp.category_rel.name if (mp and mp.category_rel) else "General"
+            if search:
+                s_lower = search.lower()
+                if s_lower not in row.alias.lower() and s_lower not in prod_name.lower():
+                    continue
+            enriched.append({
+                "id": row.id,
+                "master_product_id": row.master_product_id,
+                "product_name": prod_name,
+                "alias": row.alias,
+                "language": row.language,
+                "category": cat,
+                "created_at": dt_iso(row.created_at),
+            })
+    else:
+        for item in alias_registry.get_all():
+            mp = db.query(MasterProduct).options(joinedload(MasterProduct.category_rel)).filter(MasterProduct.id == item["mp_id"]).first()
+            prod_name = mp.name if mp else item["mp_id"]
+            cat = mp.category_rel.name if (mp and mp.category_rel) else "General"
+            if search:
+                s_lower = search.lower()
+                if s_lower not in item["alias"].lower() and s_lower not in prod_name.lower():
+                    continue
+            enriched.append({
+                "id": f"alias_{abs(hash(item['alias'])) % 1000000}",
+                "master_product_id": item["mp_id"],
+                "product_name": prod_name,
+                "alias": item["alias"],
+                "language": item.get("lang", "en"),
+                "category": cat,
+                "created_at": "2026-01-01T00:00:00Z",
+            })
+
     return {
         "total_aliases": len(enriched),
         "aliases": enriched
     }
 
 @router.post("/aliases")
-def add_product_alias(data: AdminAddAliasRequest):
-    """Admin endpoint to dynamically add or update a product alias."""
-    mp = db.master_products.get(data.master_product_id)
+def add_product_alias(
+    data: AdminAddAliasRequest,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin endpoint to dynamically add or update a persistent product alias."""
+    mp = db.query(MasterProduct).filter(MasterProduct.id == data.master_product_id).first()
     if not mp:
         raise HTTPException(status_code=404, detail="Referenced master product does not exist.")
-        
+
     entry = alias_registry.add_alias(
         alias=data.alias,
         mp_id=data.master_product_id,
-        lang=data.language
+        lang=data.language,
+        db=db,
     )
     return {
-        "message": f"Successfully registered alias '{data.alias}' for {mp['name']}.",
+        "message": f"Successfully registered alias '{data.alias}' for {mp.name}.",
         "entry": entry
     }
 

@@ -265,6 +265,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Invalid login response from backend.');
     } catch (err: any) {
       console.error('Customer login error:', err);
+      if (err?.status === 401 || err?.status === 403) {
+        setError(err?.message || 'Invalid phone/email or password.');
+        return false;
+      }
       const localMatch = availableUsers.find(
         u => (u.phone === phoneOrEmail || u.email?.toLowerCase() === phoneOrEmail.toLowerCase()) && password === 'password123'
       );

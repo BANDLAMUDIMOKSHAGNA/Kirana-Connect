@@ -18,7 +18,53 @@ from app.services.voice_agent.normalizer import (
 )
 from app.services.voice_agent.catalog_resolver import catalog_resolver
 from app.services.voice_agent.alias_registry import alias_registry
-from app.database import db
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, joinedload
+from app.database.session import SessionLocal
+from app.models.shop import Shop
+from app.models.brand import Brand
+from app.models.master_product import MasterProduct
+from app.services.catalog_queries import find_shop_by_any_id, serialize_shop, serialize_master_product, serialize_variant
+
+
+def _load_shops(db: Session) -> List[Dict[str, Any]]:
+    return [serialize_shop(s) for s in db.query(Shop).order_by(Shop.id).all()]
+
+
+def _load_shop(db: Session, shop_id: str) -> Optional[Dict[str, Any]]:
+    s = find_shop_by_any_id(db, shop_id)
+    return serialize_shop(s) if s else None
+
+
+def _load_mp_by_id_or_name(db: Session, identifier: str) -> Optional[Dict[str, Any]]:
+    mp = (
+        db.query(MasterProduct)
+        .options(
+            joinedload(MasterProduct.category_rel),
+            joinedload(MasterProduct.brand_rel),
+            joinedload(MasterProduct.variants),
+        )
+        .filter(
+            or_(
+                MasterProduct.id == identifier,
+                MasterProduct.name.ilike(identifier),
+            )
+        )
+        .first()
+    )
+    if not mp:
+        like_pat = f"%{identifier}%"
+        mp = (
+            db.query(MasterProduct)
+            .options(
+                joinedload(MasterProduct.category_rel),
+                joinedload(MasterProduct.brand_rel),
+                joinedload(MasterProduct.variants),
+            )
+            .filter(MasterProduct.name.ilike(like_pat))
+            .first()
+        )
+    return serialize_master_product(mp) if mp else None
 
 MASTER_CATEGORIES = [
     ("Rice and Rice Products", ["rice products", "rice varieties"]),
@@ -111,15 +157,46 @@ def classify_single_intent(
     detected_lang: str = "en",
     lang_name: str = "English",
     is_sub_clause: bool = False,
-    prior_intent: Optional[str] = None
+    prior_intent: Optional[str] = None,
+    db: Optional[Session] = None,
 ) -> VoiceAgentResponse:
     """Classifies a single command clause into structured intent, entities, and actions."""
+    own_session = False
+    if db is None:
+        db = SessionLocal()
+        own_session = True
+
+    try:
+        return _classify_single_intent_with_db(
+            text=text,
+            context=context,
+            detected_lang=detected_lang,
+            lang_name=lang_name,
+            is_sub_clause=is_sub_clause,
+            prior_intent=prior_intent,
+            db=db,
+        )
+    finally:
+        if own_session:
+            db.close()
+
+
+def _classify_single_intent_with_db(
+    text: str,
+    context: Optional[ClientVoiceContext] = None,
+    detected_lang: str = "en",
+    lang_name: str = "English",
+    is_sub_clause: bool = False,
+    prior_intent: Optional[str] = None,
+    db: Session = None,
+) -> VoiceAgentResponse:
     raw_text = text.strip()
     norm = normalize_text(raw_text).lower()
 
     ctx = context or ClientVoiceContext()
     current_shop = ctx.selected_shop_id or "shop_1"
-    all_shops = list(db.shops.values())
+    all_shops = _load_shops(db)
+    alias_registry.sync_from_db(db)
 
     # =========================================================================
     # 0. STATEFUL CONFIRMATION HANDLING (Clear Cart / Place Order)
@@ -172,16 +249,11 @@ def classify_single_intent(
     # =========================================================================
     if ctx.pending_clarification_item and not is_sub_clause:
         pending_id = ctx.pending_clarification_item
-        target_mp = db.master_products.get(pending_id)
-        if not target_mp:
-            for mp in db.master_products.values():
-                if mp["name"].lower() == pending_id.lower() or pending_id.lower() in [str(a).lower() for a in mp.get("search_aliases", [])]:
-                    target_mp = mp
-                    break
+        target_mp = _load_mp_by_id_or_name(db, pending_id)
 
         if target_mp:
             qty, unit = extract_quantity_and_unit(norm)
-            variants = [v for v in db.product_variants.values() if v["master_product_id"] == target_mp["id"]]
+            variants = target_mp.get("variants", [])
             matched_var = None
             if unit:
                 for v in variants:
@@ -386,7 +458,7 @@ def classify_single_intent(
         "मेरा ऑर्डर करो", "ऑर्डर की पुष्टि करो", "ऑर्डर बुक करो", "अभी ऑर्डर कर दो", "सामान ऑर्डर करो",
         "mera order karo", "order confirm karo", "order place karo"
     ]):
-        shop_rec = db.get_shop(current_shop) or (all_shops[0] if all_shops else {"name": "Sri Lakshmi Kirana Store"})
+        shop_rec = _load_shop(db, current_shop) or (all_shops[0] if all_shops else {"name": "Sri Lakshmi Kirana Store"})
         cart_total = ctx.cart_total
         item_count = ctx.item_count
         delivery_fee = 20.0
@@ -494,7 +566,7 @@ def classify_single_intent(
 
     for target_sid, shop_aliases in MULTILINGUAL_SHOPS:
         if any(sa in norm for sa in shop_aliases):
-            shop = db.get_shop(target_sid) or all_shops[0]
+            shop = _load_shop(db, target_sid) or all_shops[0]
             return VoiceAgentResponse(
                 intent="OPEN_SHOP",
                 confidence=0.96,
@@ -702,7 +774,7 @@ def classify_single_intent(
         "సబ్సే సస్తా", "సస్తా", "సస్తే", "सबसे सस्ता", "सस्ता", "सस्ती", "कम दाम", "कम कीमत", "sasta tel", "sasta chawal", "cheaper rice dikhao"
     ])
     if is_cheaper:
-        cheapest = catalog_resolver.find_cheapest_in_category(norm, shop_id=current_shop)
+        cheapest = catalog_resolver.find_cheapest_in_category(norm, shop_id=current_shop, db=db)
         pname = cheapest["name"] if cheapest else "Rice"
         price = cheapest["price"] if cheapest else 48.0
         return VoiceAgentResponse(
@@ -746,7 +818,7 @@ def classify_single_intent(
         if not cat_match:
             alias_matches = alias_registry.match_in_text(norm)
             if alias_matches:
-                mp = db.master_products.get(alias_matches[0][1])
+                mp = _load_mp_by_id_or_name(db, alias_matches[0][1])
                 if mp:
                     cat_match = mp.get("category")
         
@@ -779,10 +851,10 @@ def classify_single_intent(
 
     if is_price_enquiry:
         qty, unit = extract_quantity_and_unit(norm)
-        res = catalog_resolver.resolve_product(norm, shop_id=current_shop, requested_qty=qty, requested_unit=unit)
+        res = catalog_resolver.resolve_product(norm, shop_id=current_shop, requested_qty=qty, requested_unit=unit, db=db)
         if not res.get("matched"):
             default_mp_id = ctx.active_product_id or "mp_001"
-            res = catalog_resolver.resolve_product(default_mp_id, shop_id=current_shop, requested_qty=qty, requested_unit=unit)
+            res = catalog_resolver.resolve_product(default_mp_id, shop_id=current_shop, requested_qty=qty, requested_unit=unit, db=db)
 
         if res.get("matched"):
             pname = res["master_product"]["name"]
@@ -854,8 +926,8 @@ def classify_single_intent(
     # =========================================================================
     # Context add (e.g., "put this product in my cart", "add these items", "include this product in my order")
     if any(p in norm for p in ["put this product in my cart", "add these items", "include this product in my order", "ఈ వస్తువు కార్ట్లో వేయి", "इस सामान को कार्ट में डालो"]):
-        default_mp = db.master_products.get(ctx.active_product_id or "mp_001") or list(db.master_products.values())[0]
-        var = [v for v in db.product_variants.values() if v["master_product_id"] == default_mp["id"]][0]
+        default_mp = _load_mp_by_id_or_name(db, ctx.active_product_id or "mp_001") or _load_mp_by_id_or_name(db, "mp_001")
+        var = (default_mp.get("variants") or [{"id": "var_mp_001_1", "unit": "kg", "default_price": 50.0}])[0]
         return VoiceAgentResponse(
             intent="ADD_TO_CART",
             confidence=0.97,
@@ -920,9 +992,9 @@ def classify_single_intent(
             compound_acts = []
             item_names = []
             for term, mp_id, _ in alias_matches[:3]:
-                mp = db.master_products.get(mp_id)
+                mp = _load_mp_by_id_or_name(db, mp_id)
                 if mp:
-                    variants = [v for v in db.product_variants.values() if v["master_product_id"] == mp_id]
+                    variants = mp.get("variants", [])
                     var = variants[0] if variants else {"id": f"var_{mp_id}", "default_price": 50, "unit": "pack"}
                     item_names.append(mp["name"])
                     compound_acts.append(
@@ -957,7 +1029,7 @@ def classify_single_intent(
                 )
 
         qty, unit = extract_quantity_and_unit(norm)
-        res = catalog_resolver.resolve_product(norm, shop_id=current_shop, requested_qty=qty, requested_unit=unit)
+        res = catalog_resolver.resolve_product(norm, shop_id=current_shop, requested_qty=qty, requested_unit=unit, db=db)
 
         if res.get("ambiguous"):
             q_dict = res["clarification_question"]
@@ -1136,7 +1208,7 @@ def classify_single_intent(
     # Longest Match Priority: if specific product alias is matched and is longer or equal to category keyword, pick SEARCH_PRODUCTS
     if alias_matches and (not best_cat or alias_matches[0][2] >= best_cat_kw_len):
         term, mp_id, _ = alias_matches[0]
-        mp = db.master_products.get(mp_id)
+        mp = _load_mp_by_id_or_name(db, mp_id)
         pname = mp["name"] if mp else term
         return VoiceAgentResponse(
             intent="SEARCH_PRODUCTS",
@@ -1168,21 +1240,21 @@ def classify_single_intent(
         )
 
     # 3. Check Brands
-    for brand in db.brands.values():
-        bname = brand["name"].lower()
+    for brand in db.query(Brand).all():
+        bname = brand.name.lower()
         if len(bname) > 3 and bname in norm:
             return VoiceAgentResponse(
                 intent="SEARCH_BY_BRAND",
                 confidence=0.96,
                 detected_language=detected_lang,
                 language_name=lang_name,
-                entities={"brand": brand["name"]},
-                action=VoiceActionPayload(type="SEARCH", params={"brand": brand["name"]}),
-                speech_response=f"{brand['name']} బ్రాండ్ ఉత్పత్తులను చూపిస్తున్నాను." if "te" in detected_lang else (
-                    f"{brand['name']} ब्रांड के सामान दिखाए जा रहे हैं।" if "hi" in detected_lang else
-                    f"Showing products from {brand['name']}."
+                entities={"brand": brand.name},
+                action=VoiceActionPayload(type="SEARCH", params={"brand": brand.name}),
+                speech_response=f"{brand.name} బ్రాండ్ ఉత్పత్తులను చూపిస్తున్నాను." if "te" in detected_lang else (
+                    f"{brand.name} ब्रांड के सामान दिखाए जा रहे हैं।" if "hi" in detected_lang else
+                    f"Showing products from {brand.name}."
                 ),
-                ui_message=f"Brand: {brand['name']} ⭐"
+                ui_message=f"Brand: {brand.name} ⭐"
             )
 
     # 4. Fallback search on query keywords
@@ -1219,108 +1291,119 @@ def classify_single_intent(
         ui_message="Could not understand ❓"
     )
 
-def classify_intent(text: str, context: Optional[ClientVoiceContext] = None) -> VoiceAgentResponse:
+def classify_intent(
+    text: str,
+    context: Optional[ClientVoiceContext] = None,
+    db: Optional[Session] = None,
+) -> VoiceAgentResponse:
     """
     Main entry point for Voice Agent Intelligence System.
     Handles stateful flows, compound multi-command decomposition, and single-intent classification.
     """
-    raw_text = text.strip()
-    detected_lang, lang_name = detect_language(raw_text)
-    ctx = context or ClientVoiceContext()
+    own_session = False
+    if db is None:
+        db = SessionLocal()
+        own_session = True
 
-    # 1. Stateful flows take precedence without compound splitting
-    if (ctx.awaiting_confirmation_for or ctx.pending_clarification_item):
-        return classify_single_intent(raw_text, ctx, detected_lang, lang_name)
+    try:
+        raw_text = text.strip()
+        detected_lang, lang_name = detect_language(raw_text)
+        ctx = context or ClientVoiceContext()
 
-    # 2. Compound Multi-Command Decomposition Check
-    parts = split_compound_utterance(raw_text)
-    if len(parts) >= 2:
-        sub_resps: List[VoiceAgentResponse] = []
-        prior_intent = None
-        for p in parts:
-            resp = classify_single_intent(
-                p,
-                ctx,
-                detected_lang,
-                lang_name,
-                is_sub_clause=True,
-                prior_intent=prior_intent
-            )
-            if resp.intent != "UNKNOWN":
-                sub_resps.append(resp)
-                prior_intent = resp.intent
+        # 1. Stateful flows take precedence without compound splitting
+        if ctx.awaiting_confirmation_for or ctx.pending_clarification_item:
+            return classify_single_intent(raw_text, ctx, detected_lang, lang_name, db=db)
 
-        # If at least 2 distinct recognized clauses, merge into COMPOUND_COMMAND
-        if len(sub_resps) >= 2:
-            compound_actions: List[VoiceActionPayload] = [r.action for r in sub_resps if r.action.type != "NONE"]
-            added_items = []
-            removed_items = []
-            has_nav = False
-            has_total = False
+        # 2. Compound Multi-Command Decomposition Check
+        parts = split_compound_utterance(raw_text)
+        if len(parts) >= 2:
+            sub_resps: List[VoiceAgentResponse] = []
+            prior_intent = None
+            for p in parts:
+                resp = classify_single_intent(
+                    p,
+                    ctx,
+                    detected_lang,
+                    lang_name,
+                    is_sub_clause=True,
+                    prior_intent=prior_intent,
+                    db=db,
+                )
+                if resp.intent != "UNKNOWN":
+                    sub_resps.append(resp)
+                    prior_intent = resp.intent
 
-            for r in sub_resps:
-                if r.intent == "ADD_TO_CART":
-                    pname = r.entities.get("product_name", "item")
-                    qty = r.entities.get("quantity", 1)
-                    unit = r.entities.get("unit", "")
-                    added_items.append(f"{qty} {unit} {pname}".strip())
-                elif r.intent == "REMOVE_FROM_CART":
-                    pname = r.entities.get("product_name", "item")
-                    removed_items.append("the last item" if pname == "LAST_ITEM" else pname)
-                elif r.intent in ["OPEN_CART", "NAVIGATE_HOME", "GO_TO_CHECKOUT"]:
-                    has_nav = True
-                elif r.intent == "GET_CART_TOTAL":
-                    has_total = True
+            if len(sub_resps) >= 2:
+                compound_actions: List[VoiceActionPayload] = [r.action for r in sub_resps if r.action.type != "NONE"]
+                added_items = []
+                removed_items = []
+                has_nav = False
+                has_total = False
 
-            # Formulate unified natural speech response
-            speech_segments_en = []
-            speech_segments_te = []
-            speech_segments_hi = []
+                for r in sub_resps:
+                    if r.intent == "ADD_TO_CART":
+                        pname = r.entities.get("product_name", "item")
+                        qty = r.entities.get("quantity", 1)
+                        unit = r.entities.get("unit", "")
+                        added_items.append(f"{qty} {unit} {pname}".strip())
+                    elif r.intent == "REMOVE_FROM_CART":
+                        pname = r.entities.get("product_name", "item")
+                        removed_items.append("the last item" if pname == "LAST_ITEM" else pname)
+                    elif r.intent in ["OPEN_CART", "NAVIGATE_HOME", "GO_TO_CHECKOUT"]:
+                        has_nav = True
+                    elif r.intent == "GET_CART_TOTAL":
+                        has_total = True
 
-            if added_items:
-                joined = ", ".join(added_items)
-                speech_segments_en.append(f"Added {joined}")
-                speech_segments_te.append(f"{joined} కార్ట్‌లో చేర్చబడింది")
-                speech_segments_hi.append(f"{joined} कार्ट में जोड़ा गया")
-            if removed_items:
-                joined = ", ".join(removed_items)
-                speech_segments_en.append(f"removed {joined}")
-                speech_segments_te.append(f"{joined} తొలగించబడింది")
-                speech_segments_hi.append(f"{joined} हटाया गया")
-            if has_nav:
-                speech_segments_en.append("opening your cart")
-                speech_segments_te.append("మీ కార్ట్ తెరుస్తున్నాను")
-                speech_segments_hi.append("आपका कार्ट खोला जा रहा है")
-            if has_total:
-                cart_tot = ctx.cart_total
-                speech_segments_en.append(f"Your current total is ₹{cart_tot:.2f}")
-                speech_segments_te.append(f"మొత్తం బిల్లు ₹{cart_tot:.2f}")
-                speech_segments_hi.append(f"कुल बिल ₹{cart_tot:.2f} है")
+                speech_segments_en = []
+                speech_segments_te = []
+                speech_segments_hi = []
 
-            if "te" in detected_lang:
-                speech_resp = ", ".join(speech_segments_te) + "."
-            elif "hi" in detected_lang:
-                speech_resp = ", ".join(speech_segments_hi) + "।"
-            else:
-                speech_resp = ", ".join(speech_segments_en) + "."
+                if added_items:
+                    joined = ", ".join(added_items)
+                    speech_segments_en.append(f"Added {joined}")
+                    speech_segments_te.append(f"{joined} కార్ట్‌లో చేర్చబడింది")
+                    speech_segments_hi.append(f"{joined} कार्ट में जोड़ा गया")
+                if removed_items:
+                    joined = ", ".join(removed_items)
+                    speech_segments_en.append(f"removed {joined}")
+                    speech_segments_te.append(f"{joined} తొలగించబడింది")
+                    speech_segments_hi.append(f"{joined} हटाया गया")
+                if has_nav:
+                    speech_segments_en.append("opening your cart")
+                    speech_segments_te.append("మీ కార్ట్ తెరుస్తున్నాను")
+                    speech_segments_hi.append("आपका कार्ट खोला जा रहा है")
+                if has_total:
+                    cart_tot = ctx.cart_total
+                    speech_segments_en.append(f"Your current total is ₹{cart_tot:.2f}")
+                    speech_segments_te.append(f"మొత్తం బిల్లు ₹{cart_tot:.2f}")
+                    speech_segments_hi.append(f"कुल बिल ₹{cart_tot:.2f} है")
 
-            # Consolidated UI message
-            ui_msg = " | ".join([r.ui_message for r in sub_resps if r.ui_message])
+                if "te" in detected_lang:
+                    speech_resp = ", ".join(speech_segments_te) + "."
+                elif "hi" in detected_lang:
+                    speech_resp = ", ".join(speech_segments_hi) + "।"
+                else:
+                    speech_resp = ", ".join(speech_segments_en) + "."
 
-            return VoiceAgentResponse(
-                intent="COMPOUND_COMMAND",
-                confidence=0.98,
-                detected_language=detected_lang,
-                language_name=lang_name,
-                entities={"sub_intents": [r.intent for r in sub_resps]},
-                action=VoiceActionPayload(
-                    type="COMPOUND",
-                    sub_actions=[a.dict() for a in compound_actions]
-                ),
-                compound_actions=compound_actions,
-                speech_response=speech_resp,
-                ui_message=ui_msg or "Executed compound commands ⚡"
-            )
+                ui_msg = " | ".join([r.ui_message for r in sub_resps if r.ui_message])
 
-    # 3. Single Intent Execution
-    return classify_single_intent(raw_text, ctx, detected_lang, lang_name)
+                return VoiceAgentResponse(
+                    intent="COMPOUND_COMMAND",
+                    confidence=0.98,
+                    detected_language=detected_lang,
+                    language_name=lang_name,
+                    entities={"sub_intents": [r.intent for r in sub_resps]},
+                    action=VoiceActionPayload(
+                        type="COMPOUND",
+                        sub_actions=[a.model_dump() for a in compound_actions],
+                    ),
+                    compound_actions=compound_actions,
+                    speech_response=speech_resp,
+                    ui_message=ui_msg or "Executed compound commands ⚡",
+                )
+
+        # 3. Single Intent Execution
+        return classify_single_intent(raw_text, ctx, detected_lang, lang_name, db=db)
+    finally:
+        if own_session:
+            db.close()
